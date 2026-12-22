@@ -1,0 +1,163 @@
+# GitHub Actions CI/CD TEMPLATE — NOT TESTED
+# Replace every <PLACEHOLDER> and configure GitHub Environment protection.
+# Requires repository variables:
+# AWS_REGION, AWS_ROLE_ARN, ECR_REPOSITORY, ECS_CLUSTER,
+# ECS_STAGING_SERVICE, ECS_PRODUCTION_SERVICE, CONTAINER_NAME
+# Also provide a valid task-definition template at deploy/task-definition.json.
+
+name: build-test-deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
+jobs:
+  test-build:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run project tests
+        run: |
+          # PSEUDOCODE: replace with the application's actual test command.
+          # Example: ./gradlew test OR pytest -q OR npm test
+          echo "Replace with real lint, unit and integration test commands"
+          test -f Dockerfile
+
+      - name: Configure AWS credentials using OIDC
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push immutable image
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SHA: ${{ github.sha }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$SHA"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    needs: test-build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Render staging task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: deploy/task-definition.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ needs.test-build.outputs.image }}
+
+      - name: Deploy to staging
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ vars.ECS_STAGING_SERVICE }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Staging smoke test
+        run: |
+          # PSEUDOCODE: set STAGING_HEALTH_URL as a repository variable.
+          curl --fail --retry 5 --retry-delay 5 "${{ vars.STAGING_HEALTH_URL }}"
+
+  deploy-production:
+    needs: [test-build, deploy-staging]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production # Configure required reviewers in GitHub.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Capture current task definition (rollback reference)
+        id: previous
+        shell: bash
+        run: |
+          PREVIOUS_TASK_DEFINITION=$(aws ecs describe-services \\
+            --cluster "${{ vars.ECS_CLUSTER }}" \\
+            --services "${{ vars.ECS_PRODUCTION_SERVICE }}" \\
+            --query 'services[0].taskDefinition' --output text)
+          echo "task_definition=$PREVIOUS_TASK_DEFINITION" >> "$GITHUB_OUTPUT"
+
+      - name: Render production task definition with tested image
+        id: render-production
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: deploy/task-definition.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ needs.test-build.outputs.image }}
+
+      - name: Deploy production
+        id: production
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-production.outputs.task-definition }}
+          service: ${{ vars.ECS_PRODUCTION_SERVICE }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Production health check
+        id: health
+        continue-on-error: true
+        run: |
+          # PSEUDOCODE: replace with a real endpoint and meaningful assertions.
+          curl --fail --retry 6 --retry-delay 10 "${{ vars.PRODUCTION_HEALTH_URL }}"
+
+      - name: Roll back to known-good task definition
+        if: steps.health.outcome == 'failure'
+        run: |
+          # PSEUDOCODE — must be tested and supplied with the captured ARN.
+          aws ecs update-service \
+            --cluster "${{ vars.ECS_CLUSTER }}" \
+            --service "${{ vars.ECS_PRODUCTION_SERVICE }}" \
+            --task-definition "<PREVIOUS_TASK_DEFINITION_ARN>"
+          aws ecs wait services-stable \
+            --cluster "${{ vars.ECS_CLUSTER }}" \
+            --services "${{ vars.ECS_PRODUCTION_SERVICE }}"
+          exit 1
+
+# UNTESTED / PSEUDOCODE:
+# - Replace the placeholder task-definition JSON and validate all service names/roles.
+# - For stronger supply-chain guarantees, resolve and deploy the immutable ECR image digest.
+# - Add real test commands, health URLs, environment variables and IAM trust restrictions.
+# - Add migration compatibility checks before production deployment.
